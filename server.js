@@ -410,6 +410,7 @@ const REQUIRED_ROUTES = [
   { method: 'GET', url: '/api/session' },
   { method: 'POST', url: '/api/login' },
   { method: 'GET', url: '/api/state' },
+  { method: 'GET', url: '/api/usage/stats' },
   // 注意：/v1/models/catalog 不在这里 —— 它是裸 handler（不走 route() 注册），
   // 自检只查 routes 表，列进来会永远误报缺失。
   // 它的可用性由 tools/gen_client_models.js 实跑验证（拉不到会直接报错退出）。
@@ -947,6 +948,86 @@ route('GET', /^\/api\/credits\/ledger$/, async (req, res) => {
   const limit = Math.min(500, Math.max(1, Number(u.searchParams.get('limit')) || 100));
   const items = (creditsSvc.ledger && creditsSvc.ledger(limit)) || [];
   sendJson(res, 200, { total: items.length, items });
+});
+
+/* ---------------- 用量统计 + 模型限流检测 ----------------
+ * 数据全部来自本地已落盘结构，零上游请求：
+ *   - stats.byDay  按天聚合（credits/proxy/fail/checkin，保留 90 天）
+ *   - usageLog     逐请求明细（最近 200 条，含 model/account/credit/token）
+ *   - throttleLog  429 限流事件（最近 100 条，含预计解封时间）
+ */
+route('GET', /^\/api\/usage\/stats$/, async (req, res) => {
+  const d = store.data;
+  const byDayRaw = (d.stats && d.stats.byDay) || {};
+  const byDay = Object.keys(byDayRaw).sort().map((day) => ({
+    day,
+    credits: Math.round((Number(byDayRaw[day].credits) || 0) * 100) / 100,
+    proxy: Number(byDayRaw[day].proxy) || 0,
+    fail: Number(byDayRaw[day].fail) || 0,
+    checkin: Number(byDayRaw[day].checkin) || 0,
+  }));
+
+  // 按模型 / 按账号聚合（来自 usageLog）
+  const byModel = {};
+  const byAccount = {};
+  const usageLog = Array.isArray(d.usageLog) ? d.usageLog : [];
+  let totalCredit = 0, totalTokens = 0, totalPrompt = 0, totalCacheHit = 0, streamCount = 0;
+  for (const e of usageLog) {
+    const c = Number(e.credit) || 0;
+    const t = Number(e.total) || 0;
+    const p = Number(e.prompt) || 0;
+    const hit = Number(e.cacheHit) || 0;
+    totalCredit += c; totalTokens += t; totalPrompt += p; totalCacheHit += hit;
+    if (e.stream) streamCount += 1;
+    const m = e.model || '(未知)';
+    if (!byModel[m]) byModel[m] = { model: m, calls: 0, credit: 0, tokens: 0, cacheHit: 0 };
+    byModel[m].calls += 1; byModel[m].credit += c; byModel[m].tokens += t; byModel[m].cacheHit += hit;
+    const a = e.account || '(未知)';
+    if (!byAccount[a]) byAccount[a] = { account: a, calls: 0, credit: 0, tokens: 0 };
+    byAccount[a].calls += 1; byAccount[a].credit += c; byAccount[a].tokens += t;
+  }
+  const modelRank = Object.values(byModel).map((x) => { x.credit = Math.round(x.credit * 100) / 100; return x; })
+    .sort((a, b) => b.credit - a.credit);
+  const accountRank = Object.values(byAccount).map((x) => { x.credit = Math.round(x.credit * 100) / 100; return x; })
+    .sort((a, b) => b.credit - a.credit);
+
+  // 限流快照：当前活跃（until 未过）= 限流中；每个账号×模型取最近一条
+  const now = Date.now();
+  const throttleLog = Array.isArray(d.throttleLog) ? d.throttleLog : [];
+  const latest = {};
+  for (const t of throttleLog) {
+    const key = `${t.account}||${t.model}`;
+    if (!latest[key] || latest[key].at < t.at) latest[key] = t;
+  }
+  const throttle = Object.values(latest).map((t) => ({
+    account: t.account,
+    model: t.model,
+    at: t.at,
+    until: t.until,
+    retryAfterSec: Math.round((t.retryAfterMs || 0) / 1000),
+    active: !!t.until && t.until > now && !t.recoveredAt,
+    remainSec: Math.max(0, Math.round(((t.until || 0) - now) / 1000)),
+  })).sort((a, b) => b.at - a.at);
+
+  const summary = {
+    requests: usageLog.length,
+    totalCredit: Math.round(totalCredit * 100) / 100,
+    totalTokens: totalTokens,
+    avgCredit: usageLog.length ? Math.round(totalCredit / usageLog.length * 100) / 100 : 0,
+    cacheHitRate: totalPrompt ? Math.round(totalCacheHit / totalPrompt * 1000) / 10 : 0,
+    streamRate: usageLog.length ? Math.round(streamCount / usageLog.length * 1000) / 10 : 0,
+    days: byDay.length,
+    throttleActive: throttle.filter((t) => t.active).length,
+  };
+  sendJson(res, 200, {
+    summary,
+    byDay,
+    byModel: modelRank,
+    byAccount: accountRank,
+    throttle,
+    sampleSize: usageLog.length,
+    note: '用量统计基于网关本地流水（最近 200 条明细 / 90 天按天汇总），限流事件来自上游 429 响应。',
+  });
 });
 
 /* ---------------- 保活：令牌续期 + 活跃上报 ---------------- */

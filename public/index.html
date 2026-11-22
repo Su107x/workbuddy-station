@@ -603,7 +603,8 @@ var ICONS = {
   list:'<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
   wave:'<path d="M2 12h4l3-9 4 18 3-9h6"/>',
   qr:'<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3z"/><path d="M20 14v3M14 20h3M20 20h.01M17 17v.01"/>',
-  gift:'<path d="M20 12v9H4v-9"/><path d="M2 7h20v5H2z"/><path d="M12 21V7"/><path d="M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7z"/><path d="M12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/>'
+  gift:'<path d="M20 12v9H4v-9"/><path d="M2 7h20v5H2z"/><path d="M12 21V7"/><path d="M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7z"/><path d="M12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/>',
+  chart:'<path d="M3 3v18h18"/><rect x="7" y="10" width="3" height="8" rx="1"/><rect x="12" y="6" width="3" height="12" rx="1"/><rect x="17" y="13" width="3" height="5" rx="1"/>'
 };
 function icon(name, size){
   var p = ICONS[name] || ICONS.gear;
@@ -759,6 +760,7 @@ var NAV = [
   { sec:'监控' },
   { id:'home', name:'概览', icon:'home' },
   { id:'logs', name:'运行日志', icon:'wave', badge:function(s){ return s.logsTotal || s.logs.length || ''; } },
+  { id:'usage', name:'用量统计', icon:'chart' },
   { sec:'资源' },
   { id:'accounts', name:'账号', icon:'users', badge:function(s){ return s.summary.total || ''; } },
   { id:'credits', name:'积分', icon:'wave', badge:function(s){ return num(s.summary.credits) || ''; } },
@@ -1096,6 +1098,127 @@ function creditSummaryOf(list){
   });
   return out;
 }
+
+/* ---------- 用量统计 + 模型限流检测 ---------- */
+var USAGEV = { data:null, loaded:false, loading:false, err:'' };
+function usageRefresh(){
+  USAGEV.loading = true; USAGEV.err = '';
+  if (S.view === 'usage') paintUsage();
+  return api('/api/usage/stats').then(function(d){
+    USAGEV.data = d; USAGEV.loaded = true; USAGEV.loading = false;
+    if (S.view === 'usage') paintUsage();
+  }).catch(function(e){
+    USAGEV.loading = false; USAGEV.err = (e && e.message) || '加载失败';
+    if (S.view === 'usage') paintUsage();
+  });
+}
+function shortModel(m){
+  m = m || '';
+  var p = m.split('/'); return (p[p.length-1] || m).slice(0, 28);
+}
+function dtDay(ms){ var d = new Date(ms); return (d.getMonth()+1)+'/'+d.getDate()+' '+d.toTimeString().slice(0,5); }
+function paintUsage(){
+  var box = el('usageBody'); if (!box) return;
+  if (USAGEV.loading && !USAGEV.loaded){
+    box.innerHTML = '<div class="empty"><b>加载中…</b>正在汇总本地用量流水</div>'; return;
+  }
+  if (USAGEV.err){ box.innerHTML = '<div class="empty"><b>加载失败</b>'+esc(USAGEV.err)+'</div>'; return; }
+  var d = USAGEV.data; if (!d){ box.innerHTML = ''; return; }
+  var sum = d.summary || {};
+  var html = '';
+
+  /* KPI 卡 */
+  html += '<div class="grid g4" style="margin-bottom:14px">' +
+    stat('请求总数', num(sum.requests), '本地流水样本 '+num(d.sampleSize)+' 条', 'acc', 'chart') +
+    stat('积分消耗', fmtCredit(sum.totalCredit), '样本内累计 credit', '', 'wave') +
+    stat('平均单次', fmtCredit(sum.avgCredit), 'credit / 请求', '', 'wave') +
+    stat('缓存命中率', (sum.cacheHitRate||0)+'%', 'prompt 命中 token 占比', sum.cacheHitRate>=50?'ok':'', 'check') +
+    '</div>';
+
+  /* 限流检测块 */
+  var thr = d.throttle || [];
+  var activeCnt = thr.filter(function(t){ return t.active; }).length;
+  html += '<div class="card" style="margin-bottom:14px"><div class="card-h"><h3>模型限流检测</h3><span class="grow"></span>' +
+    '<span class="tiny">'+thr.length+' 条记录 · '+activeCnt+' 个限流中</span>' +
+    '<button class="btn sm" data-act="usageRefresh">'+icon('refresh',12)+'刷新</button></div>';
+  if (!thr.length){
+    html += '<div class="empty"><b>暂无限流记录</b>上游返回 429 时会在这里显示账号 / 模型 / 预计解封时间</div>';
+  } else {
+    html += '<div class="list">' + thr.slice(0, 12).map(function(t){
+      var remain = t.active ? ('约 '+Math.max(1, Math.ceil(t.remainSec/60))+' 分钟后解封') : '已恢复';
+      var cls = t.active ? 'warn' : 'ok';
+      return '<div class="item"><div class="ico '+cls+'">'+icon(t.active?'clock':'check',13)+'</div>' +
+        '<div class="txt"><b>'+esc(shortModel(t.model))+'</b><span>'+esc(t.account||'某账号')+' · '+
+        (t.active ? ('限流中 · '+esc(remain)) : ('已恢复 · 窗口 '+num(t.retryAfterSec)+'s'))+'</span></div>' +
+        '<div class="acts"><span class="pill '+cls+'">'+(t.active?'限流中':'正常')+'</span></div></div>';
+    }).join('') + '</div>';
+  }
+  html += '</div>';
+
+  /* 按模型排行 */
+  var bm = d.byModel || [];
+  var maxMc = Math.max.apply(null, bm.map(function(x){ return x.credit||0; }).concat([1]));
+  html += '<div class="card" style="margin-bottom:14px"><div class="card-h"><h3>按模型消耗排行</h3><span class="grow"></span>' +
+    '<span class="tiny">credit 越高越贵</span></div>';
+  if (!bm.length){ html += '<div class="empty"><b>暂无用量数据</b>发起几次代理请求后即可看到排行</div>'; }
+  else {
+    html += '<div style="display:flex;flex-direction:column;gap:11px">' + bm.slice(0, 10).map(function(x){
+      var pct = Math.max(2, Math.round((x.credit||0)/maxMc*100));
+      var hitRate = x.tokens ? Math.round((x.cacheHit||0)/Math.max(1,(x.cacheHit||0)+(x.tokens||0))*100) : 0;
+      return '<div><div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:4px;gap:10px">' +
+        '<span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'+esc(shortModel(x.model))+'</span>' +
+        '<span class="mono" style="color:var(--tx2);white-space:nowrap">'+fmtCredit(x.credit)+' credit · '+num(x.calls)+' 次</span></div>' +
+        '<div class="bar"><i style="width:'+pct+'%"></i></div></div>';
+    }).join('') + '</div>';
+  }
+  html += '</div>';
+
+  /* 按账号排行 */
+  var ba = d.byAccount || [];
+  var maxAc = Math.max.apply(null, ba.map(function(x){ return x.credit||0; }).concat([1]));
+  html += '<div class="card" style="margin-bottom:14px"><div class="card-h"><h3>按账号消耗排行</h3><span class="grow"></span>' +
+    '<span class="tiny">哪些账号在烧积分</span></div>';
+  if (!ba.length){ html += '<div class="empty"><b>暂无用量数据</b></div>'; }
+  else {
+    html += '<div style="display:flex;flex-direction:column;gap:11px">' + ba.map(function(x){
+      var pct = Math.max(2, Math.round((x.credit||0)/maxAc*100));
+      return '<div><div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:4px;gap:10px">' +
+        '<span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'+esc(x.account)+'</span>' +
+        '<span class="mono" style="color:var(--tx2);white-space:nowrap">'+fmtCredit(x.credit)+' credit · '+num(x.calls)+' 次</span></div>' +
+        '<div class="bar"><i style="width:'+pct+'%"></i></div></div>';
+    }).join('') + '</div>';
+  }
+  html += '</div>';
+
+  /* 按天趋势 */
+  var bd = (d.byDay || []).slice(-30);
+  html += '<div class="card"><div class="card-h"><h3>按天积分趋势</h3><span class="grow"></span>' +
+    '<span class="tiny">最近 '+bd.length+' 天 · 累计 '+num(sum.days)+' 天</span></div>';
+  if (!bd.length){ html += '<div class="empty"><b>暂无按天数据</b></div>'; }
+  else {
+    var maxDc = Math.max.apply(null, bd.map(function(x){ return x.credits||0; }).concat([1]));
+    html += '<div style="display:flex;align-items:flex-end;gap:4px;height:150px;padding:8px 0">' + bd.map(function(x){
+      var h = Math.max(2, Math.round((x.credits||0)/maxDc*130));
+      return '<div title="'+esc(x.day)+' · '+fmtCredit(x.credits)+' credit · '+num(x.proxy)+' 次请求" style="flex:1;min-width:6px;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%">' +
+        '<div style="width:100%;height:'+h+'px;background:var(--grad);border-radius:3px 3px 0 0;opacity:.85"></div>' +
+        '<span style="font-size:9px;color:var(--tx3);margin-top:4px;white-space:nowrap;transform:rotate(-40deg);transform-origin:center">'+esc(x.day.slice(5))+'</span></div>';
+    }).join('') + '</div>';
+  }
+  html += '</div>';
+
+  html += '<div class="tiny" style="margin-top:12px;line-height:1.6">'+esc(d.note||'')+'</div>';
+  box.innerHTML = html;
+}
+
+VIEWS.usage = {
+  render: function(){
+    return '<div id="usageBody"><div class="empty"><b>加载中…</b>正在汇总本地用量流水</div></div>';
+  },
+  after: function(){
+    if (USAGEV.loaded || USAGEV.loading) paintUsage();
+    else usageRefresh();
+  }
+};
 
 /* ---------- 积分 ---------- */
 var LEDGER_REASON = { checkin:'签到', travel:'旅行', task:'任务', refresh:'刷新', observed:'巡查' };
@@ -2698,6 +2821,13 @@ async function handleAct(act, btn, id){
       await loadLogs();
       btn.disabled = false;
       toast('日志已刷新', 'ok');
+      return;
+    }
+    if (act === 'usageRefresh'){
+      btn.disabled = true;
+      USAGEV.loaded = false;
+      await usageRefresh();
+      btn.disabled = false;
       return;
     }
     if (act === 'logAuto'){
