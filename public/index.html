@@ -3036,8 +3036,12 @@ function openSmsLogin(opts){
   });
 
   el('smsLogin').addEventListener('click', async function(){
-    var phone = (el('smsPhone').value || '').replace(/\D/g, '');
-    var code = (el('smsCode').value || '').replace(/\D/g, '');
+    // 「重新登录」模式没有 smsPhone 输入框（只显示目标账号），el('smsPhone') 为 null。
+    // 直接取 .value 会抛 TypeError，导致整个 handler 静默崩溃 —— 表现就是「点登录保存没反应」。
+    var phoneEl = el('smsPhone');
+    var phone = (phoneEl ? phoneEl.value : (smsCtl.phone || '')).replace(/\D/g, '');
+    var codeEl = el('smsCode');
+    var code = (codeEl ? codeEl.value : '').replace(/\D/g, '');
     if (!smsCtl.id || (mode !== 'session' && smsCtl.phone !== phone)){ smsSet('请先点「发送验证码」', 'warn'); return; }
     if (code.length < 4){ smsSet('请填入短信里的验证码', 'warn'); return; }
     var btn = el('smsLogin');
